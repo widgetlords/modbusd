@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use gpiod::{Active, Bias, Drive, Options};
+use log::debug;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{self, PtyMaster};
 use nix::sys::termios::{self, SetArg};
@@ -80,6 +81,7 @@ fn get_byte_time(cfg: &Termios) -> u64 {
 }
 
 fn main() {
+    env_logger::init();
     let args = Arguments::parse();
 
     let chip =
@@ -125,9 +127,11 @@ fn main() {
             termios::tcsetattr(&uart, SetArg::TCSANOW, &cfg).expect("failed to set config of UART");
 
             line.set_values(&[true]).expect("unable to set GPIO");
+            debug!("enabled tx");
 
             let mut buffer = [0u8; 256];
             let rr = read(&master, &mut buffer).expect("unable to read");
+            debug!("read {} bytes", rr);
             debug_assert_ne!(rr, 0);
             let wr = write(&uart, &buffer[0..rr]).expect("unable to write");
             debug_assert_eq!(wr, rr);
@@ -137,6 +141,7 @@ fn main() {
             sleep(Duration::from_nanos(get_byte_time(&cfg) * wr as u64));
 
             line.set_values(&[false]).expect("unable to set GPIO");
+            debug!("disabled tx");
         }
 
         if pollfds[1].revents().is_some_and(|x| x == PollFlags::POLLIN) {
