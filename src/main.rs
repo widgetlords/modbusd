@@ -1,16 +1,16 @@
+use std::cmp::max;
 use std::fs::{OpenOptions, remove_file};
 use std::io::IsTerminal;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, symlink};
-use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use gpiod::{Active, Bias, Drive, Options};
 use log::debug;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{self, PtyMaster};
-use nix::sys::termios::{self, SetArg};
+use nix::sys::termios::{self, SetArg, cfmakeraw};
 use nix::sys::termios::{BaudRate, ControlFlags, Termios, cfgetispeed};
 use nix::unistd::{read, write};
 
@@ -77,7 +77,7 @@ fn get_byte_time(cfg: &Termios) -> u64 {
         5
     };
     let parity = cfg.control_flags.contains(ControlFlags::PARENB) as u64;
-    1000000000 * (1 + data_bits + parity + stop_bits) / baud
+    1_000_000_000 * (1 + data_bits + parity + stop_bits) / baud
 }
 
 fn main() {
@@ -108,7 +108,9 @@ fn main() {
         panic!("stty is not a terminal");
     }
 
-    let pty = pty::openpty(None, None).expect("failed to create PTY");
+    let mut initial: Termios = unsafe { std::mem::zeroed() };
+    cfmakeraw(&mut initial);
+    let pty = pty::openpty(None, &initial).expect("failed to create PTY");
     let _ = remove_file(&args.vtty);
     let master = unsafe { PtyMaster::from_owned_fd(pty.master) };
     let pts_name = pty::ptsname_r(&master).expect("failed to get PTS name");
@@ -125,20 +127,38 @@ fn main() {
         if pollfds[0].revents().is_some_and(|x| x == PollFlags::POLLIN) {
             let cfg = termios::tcgetattr(&master).expect("failed to read config from master");
             termios::tcsetattr(&uart, SetArg::TCSANOW, &cfg).expect("failed to set config of UART");
+            let interframe_delay = max(
+                Duration::from_micros(1750),
+                Duration::from_nanos(get_byte_time(&cfg) * 7 / 2),
+            );
 
             line.set_values(&[true]).expect("unable to set GPIO");
             debug!("enabled tx");
 
-            let mut buffer = [0u8; 256];
-            let rr = read(&master, &mut buffer).expect("unable to read");
-            debug!("read {} bytes", rr);
-            debug_assert_ne!(rr, 0);
-            let wr = write(&uart, &buffer[0..rr]).expect("unable to write");
-            debug_assert_eq!(wr, rr);
+            loop {
+                let mut buffer = [0u8; 256];
+                let rr = read(&master, &mut buffer).expect("unable to read");
+                debug!("read {} bytes: {:?}", rr, &buffer[..rr]);
+                debug_assert_ne!(rr, 0);
+                let start = Instant::now();
+                let wr = write(&uart, &buffer[0..rr]).expect("unable to write");
+                debug_assert_eq!(wr, rr);
 
-            // tcdrain() is horribly slow, taking ~20ms longer than expected which means the response gets clobbered.
-            // So we calculate the expected transmission time and wait.
-            sleep(Duration::from_nanos(get_byte_time(&cfg) * wr as u64));
+                // tcdrain() is horribly slow, taking ~20ms longer than expected which means the response gets clobbered.
+                // So we calculate the expected transmission time and wait.
+                let elapsed = Instant::now() - start;
+                let to_sleep = Duration::from_nanos(get_byte_time(&cfg) * wr as u64) - elapsed
+                    + interframe_delay;
+                let r = poll::<PollTimeout>(
+                    &mut pollfds[0..0],
+                    to_sleep.try_into().expect("invalid poll timeout"),
+                )
+                .expect("unable to poll");
+                if r == 0 {
+                    debug!("timed out waiting for data");
+                    break;
+                }
+            }
 
             line.set_values(&[false]).expect("unable to set GPIO");
             debug!("disabled tx");
