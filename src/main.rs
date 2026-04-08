@@ -1,4 +1,3 @@
-use std::cmp::max;
 use std::fs::{OpenOptions, remove_file};
 use std::io::{IoSlice, IsTerminal};
 use std::mem::{MaybeUninit, transmute};
@@ -213,10 +212,6 @@ fn main() {
                     fuse_write_in::ref_from_prefix(buffer).expect("unable to parse fuse_write_in");
 
                 let cfg = tcgetattr(&uart).expect("failed to read config from UART");
-                let interframe_delay = max(
-                    Duration::from_micros(1750),
-                    Duration::from_nanos(get_byte_time(&cfg) * 7 / 2),
-                );
 
                 line.set_values(&[true]).expect("unable to set GPIO");
                 debug!("enabled tx");
@@ -231,7 +226,7 @@ fn main() {
 
                 // tcdrain() is horribly slow, taking ~20ms longer than expected which means the response gets clobbered.
                 // So we calculate the expected transmission time and wait.
-                sleep(Duration::from_nanos(get_byte_time(&cfg) * ret as u64) + interframe_delay);
+                sleep(Duration::from_nanos(get_byte_time(&cfg) * ret as u64).into());
 
                 line.set_values(&[false]).expect("unable to set GPIO");
                 debug!("disabled tx");
